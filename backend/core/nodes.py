@@ -141,6 +141,36 @@ def _append_facts(
     return updated
 
 
+def _append_calc_facts(
+    ledger: List[Dict[str, Any]],
+    output: str,
+    code_file: str,
+    first_id: int,
+) -> List[Dict[str, Any]]:
+    """
+    Записывает результаты одного запуска Python. Строки вида "A7: название = значение"
+    получают свой номер, на него Валидатор ссылается в отчёте. Вывод без номеров
+    записывается одним фактом.
+    """
+    numbered = re.findall(r'^\s*\[?A(\d+)\]?\s*:\s*(\S.*)$', output, re.MULTILINE)
+    if not numbered:
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        summary = "; ".join(lines)[:500] or "расчёт выполнен, вывода нет"
+        return _append_facts(ledger, [f"Python [{code_file}]: {summary}"], prefix="A", fact_type="algebraic")
+
+    updated = [dict(item) for item in ledger]
+    # Занятые номера идут последними, чтобы не отобрать номер у правильно пронумерованных
+    for number, text in sorted(numbered, key=lambda pair: int(pair[0]) < first_id):
+        entry = {"id": f"A{number}", "type": "algebraic", "text": f"Python [{code_file}]: {text.strip()[:200]}"}
+        if int(number) < first_id:
+            # Номер занят прошлым кругом, старый факт не перезаписываем
+            entry["id"] = _next_ledger_id(updated, "A")
+        # Повторный запуск после правки кода уточняет тот же результат
+        updated = [item for item in updated if item.get("id") != entry["id"]]
+        updated.append(entry)
+    return updated
+
+
 def format_facts_ledger(ledger: List[Dict[str, Any]]) -> str:
     if not ledger:
         return ""
@@ -317,6 +347,18 @@ def _extract_blacklist_terms(state: AgentCouncilState) -> List[str]:
     return list(dict.fromkeys(terms))
 
 
+def _split_fact_refs(raw_ids: str) -> List[str]:
+    """Разбирает ссылки из тега: "A1, A3–A5" -> ["A1", "A3", "A4", "A5"]."""
+    def expand(match: re.Match) -> str:
+        prefix, start, end = match.group(1), int(match.group(2)), int(match.group(3))
+        if not start <= end <= start + 100:
+            return match.group(0)
+        return ", ".join(f"{prefix}{n}" for n in range(start, end + 1))
+
+    expanded = re.sub(r'\b([USA])(\d+)\s*[-–—]\s*\1?(\d+)\b', expand, raw_ids.upper())
+    return [ref for ref in re.split(r'[,;\s]+', expanded) if ref]
+
+
 def sanitize_specification(spec_md: str, state: AgentCouncilState) -> Tuple[str, List[str]]:
     """
     Проверяет спецификацию без LLM: снимает отметки [x], сверяет ссылки на факты с реестром,
@@ -351,7 +393,7 @@ def sanitize_specification(spec_md: str, state: AgentCouncilState) -> Tuple[str,
         pieces = re.split(r'(VERIFIED_DATA|ALGEBRAIC_CHECK):', match.group(1), flags=re.IGNORECASE)
         for tag, raw_ids in zip(pieces[1::2], pieces[2::2]):
             id_pattern, problem = id_rules[tag.upper()]
-            refs = [r.upper() for r in re.split(r'[,;\s]+', raw_ids) if r]
+            refs = _split_fact_refs(raw_ids)
             invalid = [r for r in refs if not re.fullmatch(id_pattern, r) or r not in valid_ids]
             if not refs or invalid:
                 flags.append(f"Неподтверждённый тег {match.group(0)}: {problem}.")
@@ -774,6 +816,8 @@ async def validator_node(state: AgentCouncilState) -> dict:
     director_draft = state.get("director_draft", "")
     critic_report = state.get("critic_report", "")
     realist_report = state.get("realist_report", "")
+    facts_ledger = list(state.get("facts_ledger") or [])
+    first_calc_id = int(_next_ledger_id(facts_ledger, "A")[1:])
 
     validation_input = (
         f"ИСХОДНАЯ ЗАДАЧА:\n{task}\n\n"
@@ -781,7 +825,8 @@ async def validator_node(state: AgentCouncilState) -> dict:
         f"АРХИТЕКТУРНЫЙ ЧЕРТЕЖ ДИРЕКТОРА:\n{director_draft}\n\n"
         f"ОТЧЕТ ЗАМА (DEVIL'S ADVOCATE):\n{critic_report}\n\n"
         f"ДАННЫЕ РЕАЛИСТА ИЗ ПОИСКА:\n{realist_report}\n\n"
-        f"Проведи жесткий стресс-тест архитектурной хрупкости, краевых случаев и вычислений через Python code_execution."
+        f"Проведи жесткий стресс-тест архитектурной хрупкости, краевых случаев и вычислений через Python code_execution.\n"
+        f"Новые расчёты нумеруй начиная с A{first_calc_id}."
     )
 
     llm_cfg = resolve_role_llm_config("validator", state.get("model_preset"))
@@ -802,7 +847,6 @@ async def validator_node(state: AgentCouncilState) -> dict:
     raw_calcs = getattr(val_res, "calculations", None) or []
     curr_run = state.get("current_run") or get_current_run(thread_id)
     saved_calcs: List[Dict[str, Any]] = []
-    facts_ledger = list(state.get("facts_ledger") or [])
 
     for idx, calc in enumerate(raw_calcs, start=1):
         code_txt = calc.get("code", "")
@@ -822,12 +866,8 @@ async def validator_node(state: AgentCouncilState) -> dict:
         # Упавший расчёт остаётся в файлах прогона, но ничего не доказывает
         if not outcome_txt.endswith("OUTCOME_OK"):
             continue
-        summary = (output_txt or outcome_txt or "Python check executed").strip().splitlines()[0][:200]
-        facts_ledger = _append_facts(
-            facts_ledger,
-            [f"Python [{saved.get('code_file', 'calc')}]: {summary}"],
-            prefix="A",
-            fact_type="algebraic",
+        facts_ledger = _append_calc_facts(
+            facts_ledger, output_txt or "", saved.get("code_file", "calc"), first_calc_id
         )
 
     save_artifact(thread_id, "04_validator.md", val_report)

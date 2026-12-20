@@ -99,6 +99,6 @@ python -m pytest tests
 
 ## Limitations
 
-- There are no quality evals yet, so I can't show numbers that the council beats a single prompt.
+- It is not proven that the council beats a single prompt to the same model.
 - It is a local tool for one user. There is no authentication, so don't expose the port.
 - Search and code execution are Gemini's built-in tools. The project has no custom function calling.

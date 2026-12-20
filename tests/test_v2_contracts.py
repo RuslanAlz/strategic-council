@@ -352,6 +352,43 @@ async def test_failed_calculation_is_saved_but_not_a_fact():
         delete_session(thread_id)
 
 
+def test_sanitize_specification_expands_id_ranges():
+    state = {"task": "Test", "facts_ledger": [{"id": f"A{n}", "text": "a"} for n in (1, 2, 3)]}
+
+    for tag in ("A1–A3", "A1-3", "A1, A2 — A3"):
+        _, flags = sanitize_specification(f"[ALGEBRAIC_CHECK: {tag}]", state)  # type: ignore
+        assert flags == [], tag
+
+    _, flags = sanitize_specification("[ALGEBRAIC_CHECK: A1–A4]", state)  # type: ignore
+    assert len(flags) == 1
+
+
+@pytest.mark.asyncio
+async def test_each_numbered_result_becomes_its_own_fact():
+    ledger = [{"id": "U1", "type": "user", "text": "100 мест"}, {"id": "A1", "type": "algebraic", "text": "old"}]
+    with patch("backend.core.nodes.call_gemini_async") as mock_call, \
+         patch("backend.core.nodes.save_calculation_artifact", return_value={"code_file": "calc_01.py"}), \
+         patch("backend.core.nodes.save_artifact"), \
+         patch("backend.core.nodes.save_meta"), \
+         patch("backend.core.nodes.get_session_token_usage", return_value={}):
+        mock_call.return_value = SimpleNamespace(
+            text="VALIDATION_STATUS: PASS\nBLOCKING_ISSUES: None",
+            calculations=[
+                {"code": "c", "outcome": "Outcome.OUTCOME_OK", "output": "A1: taken = 9\nA2: margin = 10\nA3: seats = 94"},
+                {"code": "c", "outcome": "Outcome.OUTCOME_OK", "output": "A2: margin = 12"},
+            ],
+            sources=[],
+        )
+        out = await validator_node({"thread_id": "t", "task": "Math", "facts_ledger": ledger, "current_run": 1})  # type: ignore
+        assert "начиная с A2" in mock_call.call_args.kwargs["prompt"]
+
+    facts = {f["id"]: f["text"] for f in out["facts_ledger"]}
+    assert facts["A1"] == "old"
+    assert facts["A2"].endswith("margin = 12")
+    assert facts["A3"].endswith("seats = 94")
+    assert facts["A4"].endswith("taken = 9")
+
+
 @pytest.mark.asyncio
 async def test_constraint_conflict_preserves_pivot_count():
     state = {
